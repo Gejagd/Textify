@@ -7,7 +7,7 @@ from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from image_processor import ImageProcessor, BINARIZE_ADAPTIVE, BINARIZE_OTSU
+from image_processor import ImageProcessor, BINARIZE_ADAPTIVE, BINARIZE_OTSU, BINARIZE_MAGIC
 from image_exporter import ImageExporter
 from image_source import ImageSourceFactory, FileImageSource, CameraImageSource
 from document_detector import DocumentDetector, WARP_PERSPECTIVE, WARP_AFFINE
@@ -116,6 +116,11 @@ class TestFingerRemover(unittest.TestCase):
         cleaned = self.remover.remove_fingers(img)
         self.assertEqual(cleaned.shape, img.shape)
 
+    def test_warm_paper_not_detected_as_skin(self):
+        warm_paper = np.full((100, 100, 3), [130, 140, 145], dtype=np.uint8)
+        mask = self.remover.detect_skin_mask(warm_paper)
+        self.assertEqual(np.count_nonzero(mask), 0)
+
 
 class TestImageProcessorGrayscale(unittest.TestCase):
     def setUp(self):
@@ -136,6 +141,29 @@ class TestImageProcessorGrayscale(unittest.TestCase):
         bgr = _make_bgr()
         gray = self.proc.to_grayscale(bgr)
         self.assertEqual(gray.dtype, np.uint8)
+
+
+class TestImageProcessorIllumination(unittest.TestCase):
+    def setUp(self):
+        self.proc = ImageProcessor()
+
+    def test_normalize_illumination_same_shape_and_dtype(self):
+        gray = _make_gray()
+        norm = self.proc.normalize_illumination(gray)
+        self.assertEqual(norm.shape, gray.shape)
+        self.assertEqual(norm.dtype, np.uint8)
+
+    def test_normalize_illumination_removes_shadow_gradient(self):
+        shadowed = np.tile(np.linspace(100, 240, 100, dtype=np.uint8), (100, 1))
+        shadowed[45:55, 45:55] = 20
+        norm = self.proc.normalize_illumination(shadowed)
+        self.assertGreater(int(norm[10, 5]), 220)
+        self.assertLess(int(norm[50, 50]), 100)
+
+    def test_upscale_if_small_scales_webcam_size(self):
+        webcam_gray = _make_gray(240, 320)
+        upscaled = self.proc.upscale_if_small(webcam_gray)
+        self.assertEqual(upscaled.shape, (480, 640))
 
 
 class TestImageProcessorDenoise(unittest.TestCase):
@@ -189,6 +217,19 @@ class TestImageProcessorBinarize(unittest.TestCase):
         unique = np.unique(binary)
         for v in unique:
             self.assertIn(v, [0, 255])
+
+    def test_magic_clips_background_to_255_and_preserves_ink(self):
+        gray = np.full((64, 64), 235, dtype=np.uint8)
+        gray[20:40, 20:40] = 40
+        result = self.proc.binarize(gray, mode=BINARIZE_MAGIC)
+        self.assertEqual(int(result[5, 5]), 255)
+        self.assertEqual(int(result[30, 30]), 0)
+
+    def test_enhance_sharpen_same_shape_and_dtype(self):
+        gray = _make_gray()
+        sharpened = self.proc.enhance_sharpen(gray)
+        self.assertEqual(sharpened.shape, gray.shape)
+        self.assertEqual(sharpened.dtype, np.uint8)
 
 
 class TestImageProcessorCleanNoise(unittest.TestCase):
@@ -407,8 +448,16 @@ class TestCornerAdjuster(unittest.TestCase):
     def test_toggle_modes(self):
         self.assertEqual(self.adjuster.toggle_warp_mode(WARP_PERSPECTIVE), WARP_AFFINE)
         self.assertEqual(self.adjuster.toggle_warp_mode(WARP_AFFINE), WARP_PERSPECTIVE)
+        self.assertEqual(self.adjuster.toggle_binarize_mode(BINARIZE_MAGIC), BINARIZE_ADAPTIVE)
         self.assertEqual(self.adjuster.toggle_binarize_mode(BINARIZE_ADAPTIVE), BINARIZE_OTSU)
-        self.assertEqual(self.adjuster.toggle_binarize_mode(BINARIZE_OTSU), BINARIZE_ADAPTIVE)
+        self.assertEqual(self.adjuster.toggle_binarize_mode(BINARIZE_OTSU), BINARIZE_MAGIC)
+
+    def test_compute_display_scale_and_resize(self):
+        large_img = _make_bgr(1080, 1920)
+        scale = self.adjuster.compute_display_scale(large_img)
+        self.assertLess(scale, 1.0)
+        resized = self.adjuster.resize_for_display(large_img, scale)
+        self.assertLessEqual(max(resized.shape[:2]), 850)
 
     def test_draw_overlay_preserves_shape_and_original(self):
         img = _make_bgr(100, 100)
