@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from document_detector import DocumentDetector
+from document_detector import DocumentDetector, WARP_PERSPECTIVE
 from finger_remover import FingerRemover
 
 
@@ -10,6 +10,8 @@ ADAPTIVE_BLOCK_SIZE = 11
 ADAPTIVE_C_CONSTANT = 2
 MORPH_KERNEL_SIZE = (3, 3)
 MORPH_ITERATIONS = 1
+BINARIZE_ADAPTIVE = "adaptive"
+BINARIZE_OTSU = "otsu"
 
 
 class ImageProcessor:
@@ -17,11 +19,16 @@ class ImageProcessor:
         self._detector = DocumentDetector()
         self._finger_remover = FingerRemover()
 
-    def crop_document(self, image: np.ndarray) -> np.ndarray:
-        contour_pts = self._detector.find_document_contour(image)
-        if contour_pts is None:
+    def crop_document(
+        self,
+        image: np.ndarray,
+        pts: np.ndarray | None = None,
+        warp_mode: str = WARP_PERSPECTIVE
+    ) -> np.ndarray:
+        target_pts = pts if pts is not None else self._detector.find_document_contour(image)
+        if target_pts is None:
             return image.copy()
-        return self._detector.warp_perspective(image, contour_pts)
+        return self._detector.warp(image, target_pts, mode=warp_mode)
 
     def remove_fingers(self, image: np.ndarray) -> np.ndarray:
         return self._finger_remover.remove_fingers(image)
@@ -34,7 +41,7 @@ class ImageProcessor:
     def denoise(self, gray: np.ndarray) -> np.ndarray:
         return cv2.GaussianBlur(gray, GAUSSIAN_KERNEL_SIZE, GAUSSIAN_SIGMA)
 
-    def binarize(self, blurred: np.ndarray) -> np.ndarray:
+    def binarize_adaptive(self, blurred: np.ndarray) -> np.ndarray:
         return cv2.adaptiveThreshold(
             blurred,
             255,
@@ -43,6 +50,15 @@ class ImageProcessor:
             ADAPTIVE_BLOCK_SIZE,
             ADAPTIVE_C_CONSTANT
         )
+
+    def binarize_otsu(self, blurred: np.ndarray) -> np.ndarray:
+        _, bw = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return bw
+
+    def binarize(self, blurred: np.ndarray, mode: str = BINARIZE_ADAPTIVE) -> np.ndarray:
+        if mode == BINARIZE_OTSU:
+            return self.binarize_otsu(blurred)
+        return self.binarize_adaptive(blurred)
 
     def clean_noise(self, binary: np.ndarray) -> np.ndarray:
         kernel = cv2.getStructuringElement(
@@ -53,11 +69,17 @@ class ImageProcessor:
         )
         return opened
 
-    def process(self, image: np.ndarray) -> np.ndarray:
-        cropped = self.crop_document(image)
+    def process(
+        self,
+        image: np.ndarray,
+        pts: np.ndarray | None = None,
+        warp_mode: str = WARP_PERSPECTIVE,
+        binarize_mode: str = BINARIZE_ADAPTIVE
+    ) -> np.ndarray:
+        cropped = self.crop_document(image, pts=pts, warp_mode=warp_mode)
         finger_cleaned = self.remove_fingers(cropped)
         gray = self.to_grayscale(finger_cleaned)
         blurred = self.denoise(gray)
-        binary = self.binarize(blurred)
+        binary = self.binarize(blurred, mode=binarize_mode)
         result = self.clean_noise(binary)
         return result
