@@ -11,6 +11,9 @@ os.environ.setdefault("OPENCV_LOG_LEVEL", "SILENT")
 MAX_CAMERA_ATTEMPTS = 3
 CAMERA_INDEX_RANGE = range(MAX_CAMERA_ATTEMPTS)
 CAMERA_BACKENDS = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]
+CAMERA_TARGET_WIDTH = 1920
+CAMERA_TARGET_HEIGHT = 1080
+PREVIEW_MAX_WIDTH = 960
 CAPTURE_KEY_ENTER = 13
 CAPTURE_KEY_ESC = 27
 WINDOW_PREVIEW = "Textify CamScanner - ENTER: Capture | ESC: Cancel"
@@ -53,6 +56,8 @@ class CameraImageSource(ImageSource):
             for backend in CAMERA_BACKENDS:
                 cap = cv2.VideoCapture(idx, backend)
                 if cap.isOpened():
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_TARGET_WIDTH)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_TARGET_HEIGHT)
                     return cap
                 cap.release()
         return None
@@ -92,6 +97,17 @@ class CameraImageSource(ImageSource):
                     0.7,
                     COLOR_SEARCHING_TEXT,
                     2
+                )
+
+            frame_width = display_frame.shape[1]
+            if frame_width > PREVIEW_MAX_WIDTH:
+                scale = float(PREVIEW_MAX_WIDTH) / float(frame_width)
+                display_frame = cv2.resize(
+                    display_frame,
+                    None,
+                    fx=scale,
+                    fy=scale,
+                    interpolation=cv2.INTER_AREA
                 )
 
             cv2.imshow(WINDOW_PREVIEW, display_frame)

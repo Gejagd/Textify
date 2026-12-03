@@ -7,11 +7,12 @@ from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from image_processor import ImageProcessor
+from image_processor import ImageProcessor, BINARIZE_ADAPTIVE, BINARIZE_OTSU, BINARIZE_MAGIC
 from image_exporter import ImageExporter
 from image_source import ImageSourceFactory, FileImageSource, CameraImageSource
-from document_detector import DocumentDetector
+from document_detector import DocumentDetector, WARP_PERSPECTIVE, WARP_AFFINE
 from finger_remover import FingerRemover
+from corner_adjuster import CornerAdjuster
 from app import TextifyApp
 
 
@@ -65,6 +66,27 @@ class TestDocumentDetector(unittest.TestCase):
         self.assertGreater(warped.shape[1], 0)
         self.assertEqual(len(warped.shape), 3)
 
+    def test_default_corners_shape_and_bounds(self):
+        img = _make_bgr(100, 200)
+        corners = self.detector.default_corners(img)
+        self.assertEqual(corners.shape, (4, 2))
+        self.assertEqual(corners.dtype, np.float32)
+
+    def test_warp_affine_shape(self):
+        img = _make_image_with_document()
+        pts = np.array([[30, 30], [170, 30], [170, 170], [30, 170]], dtype=np.float32)
+        warped = self.detector.warp_affine(img, pts)
+        self.assertGreater(warped.shape[0], 0)
+        self.assertGreater(warped.shape[1], 0)
+        self.assertEqual(len(warped.shape), 3)
+
+    def test_warp_dispatch_modes(self):
+        img = _make_image_with_document()
+        pts = np.array([[30, 30], [170, 30], [170, 170], [30, 170]], dtype=np.float32)
+        persp = self.detector.warp(img, pts, mode=WARP_PERSPECTIVE)
+        affin = self.detector.warp(img, pts, mode=WARP_AFFINE)
+        self.assertEqual(persp.shape, affin.shape)
+
 
 class TestFingerRemover(unittest.TestCase):
     def setUp(self):
@@ -94,6 +116,11 @@ class TestFingerRemover(unittest.TestCase):
         cleaned = self.remover.remove_fingers(img)
         self.assertEqual(cleaned.shape, img.shape)
 
+    def test_warm_paper_not_detected_as_skin(self):
+        warm_paper = np.full((100, 100, 3), [130, 140, 145], dtype=np.uint8)
+        mask = self.remover.detect_skin_mask(warm_paper)
+        self.assertEqual(np.count_nonzero(mask), 0)
+
 
 class TestImageProcessorGrayscale(unittest.TestCase):
     def setUp(self):
@@ -114,6 +141,29 @@ class TestImageProcessorGrayscale(unittest.TestCase):
         bgr = _make_bgr()
         gray = self.proc.to_grayscale(bgr)
         self.assertEqual(gray.dtype, np.uint8)
+
+
+class TestImageProcessorIllumination(unittest.TestCase):
+    def setUp(self):
+        self.proc = ImageProcessor()
+
+    def test_normalize_illumination_same_shape_and_dtype(self):
+        gray = _make_gray()
+        norm = self.proc.normalize_illumination(gray)
+        self.assertEqual(norm.shape, gray.shape)
+        self.assertEqual(norm.dtype, np.uint8)
+
+    def test_normalize_illumination_removes_shadow_gradient(self):
+        shadowed = np.tile(np.linspace(100, 240, 100, dtype=np.uint8), (100, 1))
+        shadowed[45:55, 45:55] = 20
+        norm = self.proc.normalize_illumination(shadowed)
+        self.assertGreater(int(norm[10, 5]), 220)
+        self.assertLess(int(norm[50, 50]), 100)
+
+    def test_upscale_if_small_scales_webcam_size(self):
+        webcam_gray = _make_gray(240, 320)
+        upscaled = self.proc.upscale_if_small(webcam_gray)
+        self.assertEqual(upscaled.shape, (480, 640))
 
 
 class TestImageProcessorDenoise(unittest.TestCase):
@@ -159,6 +209,27 @@ class TestImageProcessorBinarize(unittest.TestCase):
         blurred = self.proc.denoise(gray)
         binary = self.proc.binarize(blurred)
         self.assertEqual(binary.dtype, np.uint8)
+
+    def test_otsu_output_only_0_and_255(self):
+        gray = _make_gray()
+        blurred = self.proc.denoise(gray)
+        binary = self.proc.binarize(blurred, mode=BINARIZE_OTSU)
+        unique = np.unique(binary)
+        for v in unique:
+            self.assertIn(v, [0, 255])
+
+    def test_magic_clips_background_to_255_and_preserves_ink(self):
+        gray = np.full((64, 64), 235, dtype=np.uint8)
+        gray[20:40, 20:40] = 40
+        result = self.proc.binarize(gray, mode=BINARIZE_MAGIC)
+        self.assertEqual(int(result[5, 5]), 255)
+        self.assertEqual(int(result[30, 30]), 0)
+
+    def test_enhance_sharpen_same_shape_and_dtype(self):
+        gray = _make_gray()
+        sharpened = self.proc.enhance_sharpen(gray)
+        self.assertEqual(sharpened.shape, gray.shape)
+        self.assertEqual(sharpened.dtype, np.uint8)
 
 
 class TestImageProcessorCleanNoise(unittest.TestCase):
@@ -337,17 +408,77 @@ class TestCameraImageSource(unittest.TestCase):
         self.assertIsNotNone(result)
 
 
+class TestCornerAdjuster(unittest.TestCase):
+    def setUp(self):
+        self.adjuster = CornerAdjuster()
+
+    def test_init_points_uses_explicit_points(self):
+        img = _make_bgr(100, 100)
+        pts = np.array([[10, 10], [90, 10], [90, 90], [10, 90]], dtype=np.float32)
+        res = self.adjuster.init_points(img, pts)
+        self.assertEqual(res.shape, (4, 2))
+        np.testing.assert_array_equal(res[0], [10, 10])
+
+    def test_init_points_falls_back_to_default_on_blank(self):
+        blank = np.zeros((100, 100, 3), dtype=np.uint8)
+        res = self.adjuster.init_points(blank)
+        self.assertEqual(res.shape, (4, 2))
+
+    def test_find_nearest_point_within_radius(self):
+        pts = np.array([[10, 10], [90, 10], [90, 90], [10, 90]], dtype=np.float32)
+        idx = self.adjuster.find_nearest_point(pts, 12, 12, 4)
+        self.assertEqual(idx, 0)
+
+    def test_find_nearest_point_outside_radius_returns_none(self):
+        pts = np.array([[10, 10], [90, 10], [90, 90], [10, 90]], dtype=np.float32)
+        idx = self.adjuster.find_nearest_point(pts, 50, 50, 4)
+        self.assertIsNone(idx)
+
+    def test_find_nearest_point_respects_affine_limit(self):
+        pts = np.array([[10, 10], [90, 10], [90, 90], [10, 90]], dtype=np.float32)
+        idx = self.adjuster.find_nearest_point(pts, 10, 90, 3)
+        self.assertIsNone(idx)
+
+    def test_clamp_point_within_image_bounds(self):
+        img = _make_bgr(100, 120)
+        cx, cy = self.adjuster.clamp_point(img, -10, 200)
+        self.assertEqual(cx, 0.0)
+        self.assertEqual(cy, 99.0)
+
+    def test_toggle_modes(self):
+        self.assertEqual(self.adjuster.toggle_warp_mode(WARP_PERSPECTIVE), WARP_AFFINE)
+        self.assertEqual(self.adjuster.toggle_warp_mode(WARP_AFFINE), WARP_PERSPECTIVE)
+        self.assertEqual(self.adjuster.toggle_binarize_mode(BINARIZE_MAGIC), BINARIZE_ADAPTIVE)
+        self.assertEqual(self.adjuster.toggle_binarize_mode(BINARIZE_ADAPTIVE), BINARIZE_OTSU)
+        self.assertEqual(self.adjuster.toggle_binarize_mode(BINARIZE_OTSU), BINARIZE_MAGIC)
+
+    def test_compute_display_scale_and_resize(self):
+        large_img = _make_bgr(1080, 1920)
+        scale = self.adjuster.compute_display_scale(large_img)
+        self.assertLess(scale, 1.0)
+        resized = self.adjuster.resize_for_display(large_img, scale)
+        self.assertLessEqual(max(resized.shape[:2]), 850)
+
+    def test_draw_overlay_preserves_shape_and_original(self):
+        img = _make_bgr(100, 100)
+        original = img.copy()
+        pts = np.array([[10, 10], [90, 10], [90, 90], [10, 90]], dtype=np.float32)
+        overlay = self.adjuster.draw_overlay(img, pts, WARP_PERSPECTIVE, BINARIZE_ADAPTIVE)
+        self.assertEqual(overlay.shape, img.shape)
+        np.testing.assert_array_equal(img, original)
+
+
 class TestTextifyApp(unittest.TestCase):
-    def _make_app_with_tmp(self):
+    def _make_app_with_tmp(self, interactive: bool = False):
         import tempfile
         tmp = tempfile.mkdtemp()
-        app = TextifyApp()
+        app = TextifyApp(interactive=interactive)
         app._exporter = ImageExporter(output_dir=Path(tmp))
         return app, tmp
 
     @patch("builtins.input", return_value="3")
     def test_invalid_choice_returns_error_code(self, mock_input):
-        app = TextifyApp()
+        app = TextifyApp(interactive=False)
         code = app.run()
         self.assertEqual(code, 1)
 
@@ -376,11 +507,43 @@ class TestTextifyApp(unittest.TestCase):
     @patch("builtins.input", return_value="1")
     def test_full_flow_file_returns_success(self, mock_input, mock_tk, mock_dialog, mock_imread):
         mock_tk.return_value = MagicMock()
-        app, tmp = self._make_app_with_tmp()
+        app, tmp = self._make_app_with_tmp(interactive=False)
         import shutil
         try:
             code = app.run()
             self.assertEqual(code, 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @patch("image_source.cv2.imread", return_value=_make_image_with_document())
+    @patch("image_source.filedialog.askopenfilename", return_value="/fake/valid.png")
+    @patch("image_source.tk.Tk")
+    @patch("builtins.input", return_value="1")
+    def test_interactive_adjuster_cancel_returns_error(self, mock_input, mock_tk, mock_dialog, mock_imread):
+        mock_tk.return_value = MagicMock()
+        app, tmp = self._make_app_with_tmp(interactive=True)
+        app._adjuster.adjust = MagicMock(return_value=None)
+        import shutil
+        try:
+            code = app.run()
+            self.assertEqual(code, 1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @patch("image_source.cv2.imread", return_value=_make_image_with_document())
+    @patch("image_source.filedialog.askopenfilename", return_value="/fake/valid.png")
+    @patch("image_source.tk.Tk")
+    @patch("builtins.input", return_value="1")
+    def test_interactive_adjuster_success_exports_file(self, mock_input, mock_tk, mock_dialog, mock_imread):
+        mock_tk.return_value = MagicMock()
+        app, tmp = self._make_app_with_tmp(interactive=True)
+        pts = np.array([[30, 30], [170, 30], [170, 170], [30, 170]], dtype=np.float32)
+        app._adjuster.adjust = MagicMock(return_value=(pts, WARP_AFFINE, BINARIZE_OTSU))
+        import shutil
+        try:
+            code = app.run()
+            self.assertEqual(code, 0)
+            self.assertTrue((Path(tmp) / "scan_result_01.png").exists())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
